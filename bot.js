@@ -1991,6 +1991,38 @@ async function freshJungCovers(id, p) {
   try { (await lectureCovers(b, ep, work)).forEach((f, i) => fs.copyFileSync(f, path.join(dir, `thumb_${i + 1}.jpg`))); } finally { await b.close().catch(() => {}); }
   p.coversV = 2; savePub(id, { ...loadPub(id), coversV: 2 });
 }
+// ---------- 🖼 Обложки на YouTube: файл не больше 2 МБ (иначе YouTube отказывает); не встала — повторяем сами, причину сообщаем ----------
+const thumbFile = () => path.join(DATA_DIR, 'thumbs.json');
+const ffq = args => new Promise(res => { const c = spawn('ffmpeg', ['-y', '-v', 'error', ...args]); c.on('close', res); c.on('error', () => res(1)); });
+async function thumbForYT(f) {
+  if (fs.statSync(f).size <= 1.9e6) return f;
+  const out = f.replace(/\.jpe?g$/i, '') + '_yt.jpg';
+  for (const q of [3, 5, 8, 12]) { await ffq(['-i', f, '-vf', "scale='min(1280,iw)':-2", '-q:v', String(q), out]); if (fs.existsSync(out) && fs.statSync(out).size <= 1.9e6) break; }
+  return fs.existsSync(out) ? out : f;
+}
+const thumbNoRights = m => /permission|forbidden|verif|not allowed|подтвер/i.test(String(m));
+async function putThumb(conn, vid, tf, ctx = {}) {
+  try { await setThumbnail(conn, vid, await thumbForYT(tf)); return null; }
+  catch (e) { const L = loadJ(thumbFile(), []); if (!L.some(x => x.vid === vid)) L.push({ conn, vid, tf, ...ctx, tries: 1, err: String(e.message).slice(0, 200), next: Date.now() + 20 * 60e3, at: Date.now() }); saveJ(thumbFile(), L.slice(-300)); return e.message; }
+}
+async function thumbTick() {
+  const L = loadJ(thumbFile(), []), now = Date.now(); let changed = false; const gave = [];
+  for (const x of L) { if (x.done || x.gaveUp || x.next > now) continue; changed = true;
+    if (!fs.existsSync(x.tf)) { x.gaveUp = true; x.err = 'файл обложки удалён'; gave.push(x); continue; }
+    try { await setThumbnail(x.conn, x.vid, await thumbForYT(x.tf)); x.done = Date.now(); }
+    catch (e) { x.tries++; x.err = String(e.message).slice(0, 200); x.next = now + Math.min(6, x.tries) * 3600e3; if (x.tries >= 6 || thumbNoRights(e.message)) { x.gaveUp = true; gave.push(x); } } }
+  if (changed) saveJ(thumbFile(), L);
+  if (gave.length && owner()) {
+    const noRights = [...new Set(gave.filter(x => thumbNoRights(x.err)).map(x => x.channel || 'канал'))];
+    await send(owner(), `🖼 <b>Обложки не встали</b> у ${gave.length} ${gave.length === 1 ? 'ролика' : 'роликов'}:\n${gave.slice(0, 10).map(x => `• ${esc(x.channel || '')} — «${esc(cut(x.title || x.vid, 60))}»: ${esc(cut(x.err, 90))}\n  https://youtu.be/${x.vid}`).join('\n')}${noRights.length ? `\n\n⚠️ Канал${noRights.length > 1 ? 'ы' : ''} ${esc(noRights.join(', '))} не подтвержден${noRights.length > 1 ? 'ы' : ''} по телефону — YouTube не даёт ставить свои обложки. Открой youtube.com/verify под аккаунтом канала, подтверди номер — дальше обложки пойдут сами. Уже выложенным можно поставить вручную в YouTube Studio (файлы обложек — в карточке ролика).` : ''}`, { disable_web_page_preview: true }).catch(() => {});
+  }
+}
+// 📋 /check: всё, что нужно для проверки сервера одним сообщением — диск, темы в запасе по каждому разделу, обложки
+function checkReport() {
+  const kinds = Object.values(KINDS).filter(K => Array.isArray(K.list) && K.list.length).map(K => { let left = 0, done = 0; try { left = apScripts(K).length; done = booksState(K).done.length; } catch { /* нет списка */ } return `${K.icon} ${esc(K.name)}: в запасе <b>${left}</b>${left <= AP_LOW ? ' ⚠️' : ''} · сделано ${done}`; });
+  const L = loadJ(thumbFile(), []), wait = L.filter(x => !x.done && !x.gaveUp), bad = L.filter(x => x.gaveUp && !x.done);
+  return `📋 <b>Проверка сервера</b>\n\n${diskReport()}\n\n📚 <b>Темы</b> (готовые сценарии, ещё не собранные):\n${kinds.join('\n')}\n\n🖼 <b>Обложки</b>: ${!wait.length && !bad.length ? 'все встали ✅' : `${wait.length ? `ждут повтора ${wait.length}` : ''}${wait.length && bad.length ? ', ' : ''}${bad.length ? `не встали ${bad.length}` : ''}\n${[...wait, ...bad].slice(-8).map(x => `• ${esc(x.channel || '')} «${esc(cut(x.title || x.vid, 50))}»: ${esc(cut(x.err, 80))}`).join('\n')}`}`;
+}
 async function publish(chat, id) {
   await freshJungCovers(id, loadPub(id)).catch(e => console.error('covers', e.message));
   const p = loadPub(id), file = path.join(DATA_DIR, 'projects', id, 'video.mp4');
@@ -2025,7 +2057,8 @@ async function publish(chat, id) {
         recordVideo(DATA_DIR, { id: r.id, conn: c.id, book: p.book || null, publishAt: when, channel: c.title, pid: id, series: p.series || null, topic: p.topic || null, title: p.title });
         markPublished(id, p);
         const tf = p.thumb && path.join(DATA_DIR, 'projects', id, `thumb_${p.thumb}.jpg`);
-        if (tf && fs.existsSync(tf)) await setThumbnail(c.id, r.id, tf).then(() => { lines[i] += ' · 🖼 обложка'; }).catch(e => { lines[i] += ` · ⚠️ обложка не встала: ${esc(String(e.message).slice(0, 120))}`; });
+        if (tf && fs.existsSync(tf)) { const err = await putThumb(c.id, r.id, tf, { pid: id, title: p.title, channel: c.title }); lines[i] += err ? ` · ⚠️ обложка не встала (${esc(String(err).slice(0, 100))}) — попробую ещё раз сам` : ' · 🖼 обложка'; }
+        else if (p.thumb) lines[i] += ' · ⚠️ файла обложки нет — поставь вручную в YouTube Studio';
       }
       catch (e) { lines[i] = `❌ ${esc(c.title)} — ${esc(String(e.message).slice(0, 200))}`; const cur = loadPub(id); if (cur) savePub(id, { ...cur, err: String(e.message).slice(0, 200), errAt: Date.now() }); if (isChanLimit(e.message)) { chanLimitHit(c.id); lines[i] += ' · ⏸ у канала кончился суточный лимит загрузок (подтверди канал по телефону) — повторю через сутки, остальные каналы грузятся'; } else if (isQuota(e.message)) quotaHit(); }
       await edit(chat, m.message_id, `<b>🚀 Публикация на YouTube</b>\n${lines.join('\n')}`);
@@ -2418,6 +2451,7 @@ async function onUpdate(u) {
     } catch (e) { return send(chat, `❌ Не нашёл канал: <code>${esc(String(e.message).slice(0, 200))}</code>\nПроверьте адрес и что бот добавлен в канал.`); }
   }
   if (m.text && /^\/books/.test(m.text)) return showBooks(chat);
+  if (m.text && /^\/check/.test(m.text)) { diskJanitor(true); return send(chat, checkReport(), { disable_web_page_preview: true }); }
   if (m.text && /^\/disk/.test(m.text)) { const fr = diskJanitor(true); return send(chat, `${fr ? `🧹 Убрал промежуточные файлы: ${(fr / 2 ** 30).toFixed(1).replace('.', ',')} ГБ\n\n` : ''}${diskReport()}`); }
   if (m.text && /^\/update/.test(m.text)) {
     fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(path.join(DATA_DIR, 'update-now'), String(Date.now()));
@@ -2615,7 +2649,7 @@ async function main() {
   setTimeout(() => offerMove(owner()).catch(e => console.error('move', e.message)), 20e3);
   { const st = shortsAuto(); if (!st.daily) { st.on = true; st.daily = true; saveJ(shAutoFile(), st); } }   // с 01.11: Shorts каждый день на всех каналах — включаем один раз
   setInterval(() => inboxTick().catch(e => console.error('inbox', e.message)), 60 * 1000);
-  setInterval(statsTick, 60 * 1000); setInterval(ytCheckTick, 60 * 1000); setInterval(() => shortsTick().catch(e => console.error('shorts auto', e.message)), 60 * 1000); setInterval(() => autopilotTick().catch(e => console.error('autopilot', e.message)), 10 * 60 * 1000); setInterval(() => factTick().catch(e => console.error('facts', e.message)), 10 * 60 * 1000); setInterval(() => crushTick().catch(e => console.error('crush', e.message)), 10 * 60 * 1000); setInterval(diskTick, 60 * 60 * 1000); setTimeout(diskTick, 60 * 1000); setTimeout(diskAlert, 3 * 60 * 1000); setInterval(diskAlert, 6 * 3600 * 1000); setInterval(() => reportTick().catch(e => console.error('report', e.message)), 5 * 60 * 1000); setInterval(() => analyticsTick().catch(e => console.error('analytics', e.message)), 10 * 60 * 1000); setInterval(() => seoTick().catch(e => console.error('seo', e.message)), 5 * 60 * 1000);
+  setInterval(statsTick, 60 * 1000); setInterval(ytCheckTick, 60 * 1000); setInterval(() => shortsTick().catch(e => console.error('shorts auto', e.message)), 60 * 1000); setInterval(() => autopilotTick().catch(e => console.error('autopilot', e.message)), 10 * 60 * 1000); setInterval(() => factTick().catch(e => console.error('facts', e.message)), 10 * 60 * 1000); setInterval(() => crushTick().catch(e => console.error('crush', e.message)), 10 * 60 * 1000); setInterval(() => thumbTick().catch(e => console.error('thumbs', e.message)), 10 * 60 * 1000); setInterval(diskTick, 60 * 60 * 1000); setTimeout(diskTick, 60 * 1000); setTimeout(diskAlert, 3 * 60 * 1000); setInterval(diskAlert, 6 * 3600 * 1000); setInterval(() => reportTick().catch(e => console.error('report', e.message)), 5 * 60 * 1000); setInterval(() => analyticsTick().catch(e => console.error('analytics', e.message)), 10 * 60 * 1000); setInterval(() => seoTick().catch(e => console.error('seo', e.message)), 5 * 60 * 1000);
   let offset = 0;
   for (;;) {
     try {
